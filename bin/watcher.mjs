@@ -1,0 +1,323 @@
+#!/usr/bin/env node
+/**
+ * claude-awareness — context awareness for Claude Code sessions
+ *
+ * Single entry point for all hook operations:
+ *   --init          Read stdin (hook JSON), init cache + return nothing
+ *   --start-watcher Read stdin (hook JSON), spawn watcher in background
+ *   --inject        Read stdin (hook JSON), return additionalContext if pending
+ *   --cleanup       Read stdin (hook JSON), kill watcher + clean up
+ *   --watch <transcript> <cache> <limit>  Long-running JSONL watcher (internal)
+ */
+
+import {
+  readFileSync, writeFileSync, renameSync, unlinkSync,
+  existsSync, statSync, openSync, readSync, closeSync, mkdirSync,
+} from 'node:fs';
+import { spawn } from 'node:child_process';
+import { homedir } from 'node:os';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const CACHE_DIR = join(homedir(), '.claude', 'awareness');
+const SETTINGS_PATH = join(homedir(), '.claude', 'settings.json');
+
+// --- Utilities ---
+
+function contextLimit(model) {
+  return model?.includes('[1m]') ? 966000 : 166000;
+}
+
+function writeCacheAtomic(path, data) {
+  const tmp = path + '.tmp';
+  writeFileSync(tmp, JSON.stringify(data, null, 2));
+  renameSync(tmp, path);
+}
+
+function readCacheSafe(path) {
+  try { return JSON.parse(readFileSync(path, 'utf8')); }
+  catch { return null; }
+}
+
+function getEffortFromSettings() {
+  try { return JSON.parse(readFileSync(SETTINGS_PATH, 'utf8')).effortLevel || 'high'; }
+  catch { return 'high'; }
+}
+
+function extractTokens(usage) {
+  if (!usage) return 0;
+  return (usage.cache_read_input_tokens || 0) +
+         (usage.cache_creation_input_tokens || 0) +
+         (usage.input_tokens || 0);
+}
+
+function extractContent(msg) {
+  const content = msg?.content;
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    for (const item of content) {
+      if (item?.type === 'text') return item.text || '';
+    }
+  }
+  return '';
+}
+
+function parseSlashCommands(text) {
+  const changes = {};
+  const modelMatch = text.match(/<command-name>\/model<\/command-name>[\s\S]*?<command-args>(.*?)<\/command-args>/);
+  if (modelMatch?.[1]?.trim()) changes.model = modelMatch[1].trim();
+  const effortMatch = text.match(/<command-name>\/effort<\/command-name>[\s\S]*?<command-args>(.*?)<\/command-args>/);
+  if (effortMatch?.[1]?.trim()) changes.effort = effortMatch[1].trim();
+  return changes;
+}
+
+async function readStdin() {
+  const chunks = [];
+  for await (const chunk of process.stdin) chunks.push(chunk);
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+function parseHookInput(raw) {
+  try { return JSON.parse(raw); }
+  catch { return {}; }
+}
+
+function cachePath(sessionId) {
+  return join(CACHE_DIR, `${sessionId}.json`);
+}
+
+function pidPath(sessionId) {
+  return join(CACHE_DIR, `${sessionId}.pid`);
+}
+
+// --- Cold scan: read JSONL backwards for current state ---
+
+function coldScan(transcriptPath) {
+  let tokens = 0, model = '', effort = '';
+  try {
+    const lines = readFileSync(transcriptPath, 'utf8').split('\n').filter(Boolean);
+    let foundTokens = false, foundModel = false, foundEffort = false;
+
+    for (let i = lines.length - 1; i >= 0; i--) {
+      let obj;
+      try { obj = JSON.parse(lines[i]); } catch { continue; }
+
+      if (obj.type === 'system' && obj.subtype === 'compact_boundary') break;
+
+      if (!foundTokens && obj.type === 'assistant') {
+        const t = extractTokens(obj.message?.usage);
+        if (t > 0) { tokens = t; foundTokens = true; }
+      }
+
+      if ((!foundModel || !foundEffort) && obj.type === 'user') {
+        const content = extractContent(obj.message);
+        const cmds = parseSlashCommands(content);
+        if (!foundModel && cmds.model) { model = cmds.model; foundModel = true; }
+        if (!foundEffort && cmds.effort) { effort = cmds.effort; foundEffort = true; }
+      }
+
+      if (foundTokens && foundModel && foundEffort) break;
+    }
+  } catch { /* empty or unreadable */ }
+  return { tokens, model, effort };
+}
+
+// --- Commands ---
+
+async function init() {
+  mkdirSync(CACHE_DIR, { recursive: true });
+
+  const input = parseHookInput(await readStdin());
+  const { session_id, model, transcript_path } = input;
+  if (!session_id || !transcript_path) process.exit(0);
+
+  let currentModel = model || '';
+  let currentEffort = getEffortFromSettings();
+  let tokens = 0;
+
+  if (existsSync(transcript_path)) {
+    const cold = coldScan(transcript_path);
+    if (cold.tokens > 0) tokens = cold.tokens;
+    if (cold.model) currentModel = cold.model;
+    if (cold.effort) currentEffort = cold.effort;
+  }
+
+  writeCacheAtomic(cachePath(session_id), {
+    processed: false,
+    message: 'Session started',
+    model: currentModel,
+    effort: currentEffort,
+    tokens,
+    limit: contextLimit(currentModel),
+    transcript: transcript_path,
+    timestamp: new Date().toISOString(),
+  });
+}
+
+async function startWatcher() {
+  const input = parseHookInput(await readStdin());
+  const { session_id, transcript_path, model } = input;
+  if (!session_id || !transcript_path) process.exit(0);
+
+  const cFile = cachePath(session_id);
+  const limit = contextLimit(model);
+
+  // Spawn watcher as detached child
+  const child = spawn('node', [
+    __filename, '--watch', transcript_path, cFile, String(limit),
+  ], {
+    detached: true,
+    stdio: 'ignore',
+  });
+  child.unref();
+
+  writeFileSync(pidPath(session_id), String(child.pid));
+}
+
+async function inject() {
+  const input = parseHookInput(await readStdin());
+  const { session_id } = input;
+  if (!session_id) process.exit(0);
+
+  const cFile = cachePath(session_id);
+  const cache = readCacheSafe(cFile);
+  if (!cache || cache.processed) process.exit(0);
+
+  const pct = cache.limit > 0 ? Math.floor(cache.tokens * 100 / cache.limit) : 0;
+  const remaining = cache.limit - cache.tokens;
+  const msg = `[awareness] ${cache.message} | Model: ${cache.model} | Effort: ${cache.effort} | Context: ${pct}% (${remaining} remaining)`;
+
+  cache.processed = true;
+  writeCacheAtomic(cFile, cache);
+
+  process.stdout.write(JSON.stringify({
+    hookSpecificOutput: {
+      hookEventName: 'UserPromptSubmit',
+      additionalContext: msg,
+    },
+  }));
+}
+
+async function cleanup() {
+  const input = parseHookInput(await readStdin());
+  const { session_id } = input;
+  if (!session_id) process.exit(0);
+
+  const pFile = pidPath(session_id);
+  if (existsSync(pFile)) {
+    try {
+      const pid = parseInt(readFileSync(pFile, 'utf8').trim());
+      process.kill(pid);
+    } catch { /* already dead */ }
+    try { unlinkSync(pFile); } catch {}
+  }
+  try { unlinkSync(cachePath(session_id)); } catch {}
+  try { unlinkSync(join(CACHE_DIR, `${session_id}.watcher.log`)); } catch {}
+}
+
+async function watch(transcriptPath, cacheFilePath, limitArg) {
+  let limit = parseInt(limitArg);
+  let warned75 = false, warned90 = false;
+  let lastTokens = 0, lastModel = '', lastEffort = '';
+
+  // Read initial state from cache
+  const cache = readCacheSafe(cacheFilePath);
+  if (cache) {
+    lastTokens = cache.tokens || 0;
+    lastModel = cache.model || '';
+    lastEffort = cache.effort || '';
+  }
+
+  function update(message) {
+    writeCacheAtomic(cacheFilePath, {
+      processed: false,
+      message,
+      model: lastModel,
+      effort: lastEffort,
+      tokens: lastTokens,
+      limit,
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  // Wait for transcript to exist
+  for (let i = 0; i < 60; i++) {
+    if (existsSync(transcriptPath)) break;
+    await new Promise(r => setTimeout(r, 500));
+  }
+  if (!existsSync(transcriptPath)) process.exit(1);
+
+  // Start from end of file
+  let bytesRead = statSync(transcriptPath).size;
+
+  // Poll for new content every 500ms
+  setInterval(() => {
+    let currentSize;
+    try { currentSize = statSync(transcriptPath).size; } catch { return; }
+    if (currentSize <= bytesRead) return;
+
+    // Read new bytes
+    const buf = Buffer.alloc(currentSize - bytesRead);
+    const fd = openSync(transcriptPath, 'r');
+    readSync(fd, buf, 0, buf.length, bytesRead);
+    closeSync(fd);
+    bytesRead = currentSize;
+
+    for (const line of buf.toString('utf8').split('\n').filter(Boolean)) {
+      let obj;
+      try { obj = JSON.parse(line); } catch { continue; }
+
+      if (obj.type === 'assistant') {
+        const tokens = extractTokens(obj.message?.usage);
+        if (tokens > 0) {
+          lastTokens = tokens;
+          if (limit > 0) {
+            const pct = Math.floor(lastTokens * 100 / limit);
+            if (pct >= 90 && !warned90) {
+              warned90 = true;
+              update(`Context at ${pct}% — consider compacting`);
+            } else if (pct >= 75 && !warned75) {
+              warned75 = true;
+              update(`Context at ${pct}%`);
+            }
+          }
+        }
+      } else if (obj.type === 'user') {
+        const content = extractContent(obj.message);
+        const cmds = parseSlashCommands(content);
+        let changed = false;
+
+        if (cmds.model && cmds.model !== lastModel) {
+          lastModel = cmds.model;
+          limit = contextLimit(cmds.model);
+          warned75 = false; warned90 = false;
+          changed = true;
+        }
+        if (cmds.effort && cmds.effort !== lastEffort) {
+          lastEffort = cmds.effort;
+          changed = true;
+        }
+        if (changed) update('Settings changed');
+      } else if (obj.type === 'system' && obj.subtype === 'compact_boundary') {
+        warned75 = false; warned90 = false;
+        update('Context compacted');
+      }
+    }
+  }, 500);
+}
+
+// --- Entry point ---
+
+const [,, command, ...args] = process.argv;
+
+switch (command) {
+  case '--init': await init(); break;
+  case '--start-watcher': await startWatcher(); break;
+  case '--inject': await inject(); break;
+  case '--cleanup': await cleanup(); break;
+  case '--watch': await watch(args[0], args[1], args[2]); break;
+  default:
+    console.error('Usage: watcher.mjs --init|--start-watcher|--inject|--cleanup|--watch');
+    process.exit(1);
+}

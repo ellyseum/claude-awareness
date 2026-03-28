@@ -6,12 +6,12 @@
         "hooks": [
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/session-start.sh",
+            "command": "node ${CLAUDE_PLUGIN_ROOT}/bin/watcher.mjs --init",
             "timeout": 10
           },
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/start-watcher.sh",
+            "command": "node ${CLAUDE_PLUGIN_ROOT}/bin/watcher.mjs --start-watcher",
             "async": true,
             "timeout": 5
           }
@@ -23,7 +23,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/session-end.sh",
+            "command": "node ${CLAUDE_PLUGIN_ROOT}/bin/watcher.mjs --cleanup",
             "timeout": 5
           }
         ]
@@ -34,7 +34,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/inject.sh",
+            "command": "node ${CLAUDE_PLUGIN_ROOT}/bin/watcher.mjs --inject",
             "timeout": 5
           }
         ]
