@@ -25,6 +25,16 @@ const SETTINGS_PATH = join(homedir(), '.claude', 'settings.json');
 
 // --- Utilities ---
 
+function formatDuration(ms) {
+  const s = Math.floor(ms / 1000);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  const rm = m % 60;
+  return rm > 0 ? `${h}h${rm}m` : `${h}h`;
+}
+
 function contextLimit(model) {
   return model?.includes('[1m]') ? 966000 : 166000;
 }
@@ -143,6 +153,7 @@ async function init() {
     if (cold.effort) currentEffort = cold.effort;
   }
 
+  const now = new Date().toISOString();
   writeCacheAtomic(cachePath(session_id), {
     processed: false,
     message: 'Session started',
@@ -151,7 +162,9 @@ async function init() {
     tokens,
     limit: contextLimit(currentModel),
     transcript: transcript_path,
-    timestamp: new Date().toISOString(),
+    sessionStart: now,
+    lastActivity: now,
+    timestamp: now,
   });
 }
 
@@ -186,7 +199,23 @@ async function inject() {
 
   const pct = cache.limit > 0 ? Math.floor(cache.tokens * 100 / cache.limit) : 0;
   const remaining = cache.limit - cache.tokens;
-  const msg = `[awareness] ${cache.message} | Model: ${cache.model} | Effort: ${cache.effort} | Context: ${pct}% (${remaining} remaining)`;
+
+  // Time info
+  const now = new Date();
+  const localTime = now.toLocaleString('en-US', { timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, hour: 'numeric', minute: '2-digit', hour12: true });
+  const sessionDur = cache.sessionStart ? formatDuration(now - new Date(cache.sessionStart)) : '?';
+  const idleTime = cache.lastActivity ? formatDuration(now - new Date(cache.lastActivity)) : '?';
+
+  const parts = [
+    `[awareness] ${cache.message}`,
+    `Model: ${cache.model}`,
+    `Effort: ${cache.effort}`,
+    `Context: ${pct}% (${remaining} remaining)`,
+    `Session: ${sessionDur}`,
+    idleTime !== '0s' ? `Idle: ${idleTime}` : null,
+    `Time: ${localTime}`,
+  ].filter(Boolean);
+  const msg = parts.join(' | ');
 
   cache.processed = true;
   writeCacheAtomic(cFile, cache);
@@ -223,6 +252,9 @@ async function watch(transcriptPath, cacheFilePath, limitArg) {
 
   // Read initial state from cache (--init already computed the correct limit)
   const cache = readCacheSafe(cacheFilePath);
+  let lastInjectedAt = Date.now();
+  const PERIODIC_MS = 2 * 60 * 1000; // 2 minutes
+
   if (cache) {
     lastTokens = cache.tokens || 0;
     lastModel = cache.model || '';
@@ -231,6 +263,8 @@ async function watch(transcriptPath, cacheFilePath, limitArg) {
   }
 
   function update(message) {
+    lastInjectedAt = Date.now();
+    const current = readCacheSafe(cacheFilePath);
     writeCacheAtomic(cacheFilePath, {
       processed: false,
       message,
@@ -238,18 +272,26 @@ async function watch(transcriptPath, cacheFilePath, limitArg) {
       effort: lastEffort,
       tokens: lastTokens,
       limit,
+      sessionStart: current?.sessionStart || new Date().toISOString(),
+      lastActivity: new Date().toISOString(),
       timestamp: new Date().toISOString(),
     });
   }
 
   // Silent update: refresh tokens/state without triggering injection
+  // Unless 2+ minutes since last inject — then trigger a periodic status update
   function refreshCache() {
+    if (Date.now() - lastInjectedAt >= PERIODIC_MS) {
+      update('Status update');
+      return;
+    }
     const current = readCacheSafe(cacheFilePath);
     if (!current) return;
     current.tokens = lastTokens;
     current.model = lastModel;
     current.effort = lastEffort;
     current.limit = limit;
+    current.lastActivity = new Date().toISOString();
     writeCacheAtomic(cacheFilePath, current);
   }
 
