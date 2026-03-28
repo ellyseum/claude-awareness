@@ -109,12 +109,16 @@ function parseHookInput(raw) {
   catch { return {}; }
 }
 
-function cachePath(sessionId) {
-  return join(CACHE_DIR, `${sessionId}.json`);
+function cacheKey(sessionId, claudePid) {
+  return claudePid ? `${sessionId}-${claudePid}` : sessionId;
 }
 
-function pidPath(sessionId) {
-  return join(CACHE_DIR, `${sessionId}.pid`);
+function cachePath(key) {
+  return join(CACHE_DIR, `${key}.json`);
+}
+
+function pidPath(key) {
+  return join(CACHE_DIR, `${key}.pid`);
 }
 
 // --- Cold scan: read JSONL backwards for current state ---
@@ -189,7 +193,9 @@ async function init() {
 
   const now = new Date().toISOString();
   const claudePid = findClaudePid();
-  writeCacheAtomic(cachePath(session_id), {
+  const key = cacheKey(session_id, claudePid);
+
+  writeCacheAtomic(cachePath(key), {
     processed: false,
     message: null,
     model: currentModel,
@@ -209,10 +215,11 @@ async function startWatcher() {
   const { session_id, transcript_path, model } = input;
   if (!session_id || !transcript_path) process.exit(0);
 
-  const cFile = cachePath(session_id);
+  const claudePid = findClaudePid();
+  const key = cacheKey(session_id, claudePid);
+  const cFile = cachePath(key);
   const limit = contextLimit(model);
 
-  // Spawn watcher as detached child
   const child = spawn('node', [
     __filename, '--watch', transcript_path, cFile, String(limit),
   ], {
@@ -221,7 +228,7 @@ async function startWatcher() {
   });
   child.unref();
 
-  writeFileSync(pidPath(session_id), String(child.pid));
+  writeFileSync(pidPath(key), String(child.pid));
 }
 
 async function inject() {
@@ -229,7 +236,9 @@ async function inject() {
   const { session_id } = input;
   if (!session_id) process.exit(0);
 
-  const cFile = cachePath(session_id);
+  const claudePid = findClaudePid();
+  const key = cacheKey(session_id, claudePid);
+  const cFile = cachePath(key);
   const cache = readCacheSafe(cFile);
   if (!cache || cache.processed) process.exit(0);
 
@@ -263,7 +272,10 @@ async function cleanup() {
   const { session_id } = input;
   if (!session_id) process.exit(0);
 
-  const pFile = pidPath(session_id);
+  const claudePid = findClaudePid();
+  const key = cacheKey(session_id, claudePid);
+
+  const pFile = pidPath(key);
   if (existsSync(pFile)) {
     try {
       const pid = parseInt(readFileSync(pFile, 'utf8').trim());
@@ -271,8 +283,8 @@ async function cleanup() {
     } catch { /* already dead */ }
     try { unlinkSync(pFile); } catch {}
   }
-  try { unlinkSync(cachePath(session_id)); } catch {}
-  try { unlinkSync(join(CACHE_DIR, `${session_id}.watcher.log`)); } catch {}
+  try { unlinkSync(cachePath(key)); } catch {}
+  try { unlinkSync(join(CACHE_DIR, `${key}.watcher.log`)); } catch {}
 }
 
 async function watch(transcriptPath, cacheFilePath, limitArg) {
