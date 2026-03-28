@@ -312,6 +312,17 @@ async function watch(transcriptPath, cacheFilePath, limitArg) {
     catch { return false; }
   }
 
+  // Clean up own files on exit (any reason)
+  function selfCleanup() {
+    try { unlinkSync(cacheFilePath); } catch {}
+    // Derive PID file path from cache path
+    const pFile = cacheFilePath.replace('.json', '.pid');
+    try { unlinkSync(pFile); } catch {}
+  }
+  process.on('exit', selfCleanup);
+  process.on('SIGTERM', () => process.exit(0));
+  process.on('SIGINT', () => process.exit(0));
+
   function update(message) {
     lastInjectedAt = Date.now();
     const current = readCacheSafe(cacheFilePath);
