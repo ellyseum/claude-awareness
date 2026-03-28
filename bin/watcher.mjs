@@ -202,7 +202,7 @@ async function inject() {
 
   // Time info
   const now = new Date();
-  const localTime = now.toLocaleString('en-US', { timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, hour: 'numeric', minute: '2-digit', hour12: true });
+  const localTime = now.toLocaleString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true, timeZoneName: 'short' });
   const sessionDur = cache.sessionStart ? formatDuration(now - new Date(cache.sessionStart)) : '?';
   const idleTime = cache.lastActivity ? formatDuration(now - new Date(cache.lastActivity)) : '?';
 
