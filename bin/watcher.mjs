@@ -54,7 +54,11 @@ function formatDuration(ms) {
 }
 
 function contextLimit(model) {
-  return model?.includes('[1m]') ? 966000 : 166000;
+  // opus = 1M, everything else = 200k
+  if (!model) return 166000;
+  const m = model.toLowerCase();
+  if (m.includes('[1m]') || m.includes('opus')) return 966000;
+  return 166000;
 }
 
 function writeCacheAtomic(path, data) {
@@ -66,6 +70,11 @@ function writeCacheAtomic(path, data) {
 function readCacheSafe(path) {
   try { return JSON.parse(readFileSync(path, 'utf8')); }
   catch { return null; }
+}
+
+function getModelFromSettings() {
+  try { return JSON.parse(readFileSync(SETTINGS_PATH, 'utf8')).model || ''; }
+  catch { return ''; }
 }
 
 function getEffortFromSettings() {
@@ -170,17 +179,18 @@ async function init() {
   } catch {}
 
   const input = parseHookInput(await readStdin());
+
   const { session_id, model, transcript_path } = input;
   if (!session_id || !transcript_path) process.exit(0);
 
-  let currentModel = model || '';
-  let currentEffort = getEffortFromSettings();
   let tokens = 0;
-
   if (existsSync(transcript_path)) {
     const coldTokens = coldScanTokens(transcript_path);
     if (coldTokens > 0) tokens = coldTokens;
   }
+
+  // Context limit: opus = 1M, everything else = 200k, tokens > 200k = definitely 1M
+  const limit = tokens > 166000 ? 966000 : contextLimit(model || getModelFromSettings());
 
   const now = new Date().toISOString();
   const claudePid = findClaudePid();
@@ -189,10 +199,10 @@ async function init() {
   writeCacheAtomic(cachePath(key), {
     processed: false,
     message: null,
-    model: currentModel,
-    effort: currentEffort,
+    model: model || '',
+    effort: getEffortFromSettings(),
     tokens,
-    limit: contextLimit(currentModel),
+    limit,
     transcript: transcript_path,
     claudePid,
     sessionStart: now,
