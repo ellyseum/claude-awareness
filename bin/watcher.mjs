@@ -156,7 +156,7 @@ async function init() {
   const now = new Date().toISOString();
   writeCacheAtomic(cachePath(session_id), {
     processed: false,
-    message: 'Session started',
+    message: null,
     model: currentModel,
     effort: currentEffort,
     tokens,
@@ -201,7 +201,15 @@ async function inject() {
   const total = Math.round(cache.limit / 1000);
   const now = new Date();
   const localTime = now.toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', hour12: true, timeZoneName: 'short' });
-  const msg = `[awareness] context: ${used}k/${total}k ${localTime}`;
+  const pct = total > 0 ? Math.floor(used * 100 / total) : 0;
+  const rem = total - used;
+  let warning = '';
+  if (pct >= 95) {
+    warning = ` | AUTOCOMPACT IMMINENT (${pct}%, ${rem}k left) — compact or wrap up`;
+  } else if (pct >= 90) {
+    warning = ` | autocompact approaching (${pct}%, ${rem}k left)`;
+  }
+  const msg = `[awareness] context: ${used}k/${total}k ${localTime}${warning}`;
 
   cache.processed = true;
   writeCacheAtomic(cFile, cache);
@@ -233,7 +241,7 @@ async function cleanup() {
 
 async function watch(transcriptPath, cacheFilePath, limitArg) {
   let limit = parseInt(limitArg);
-  let warned75 = false, warned90 = false;
+  let warned75 = false, warned90 = false, warned95 = false;
   let lastTokens = 0, lastModel = '', lastEffort = '';
 
   // Read initial state from cache (--init already computed the correct limit)
@@ -268,7 +276,7 @@ async function watch(transcriptPath, cacheFilePath, limitArg) {
   // Unless 2+ minutes since last inject — then trigger a periodic status update
   function refreshCache() {
     if (Date.now() - lastInjectedAt >= PERIODIC_MS) {
-      update('Status update');
+      update(null);
       return;
     }
     const current = readCacheSafe(cacheFilePath);
@@ -314,12 +322,16 @@ async function watch(transcriptPath, cacheFilePath, limitArg) {
           lastTokens = tokens;
           if (limit > 0) {
             const pct = Math.floor(lastTokens * 100 / limit);
-            if (pct >= 90 && !warned90) {
+            const rem = Math.round((limit - lastTokens) / 1000);
+            if (pct >= 95 && !warned95) {
+              warned95 = true;
+              update(`AUTOCOMPACT IMMINENT (${pct}%, ${rem}k left) — compact or wrap up`);
+            } else if (pct >= 90 && !warned90) {
               warned90 = true;
-              update(`Context at ${pct}% — consider compacting`);
+              update(`autocompact approaching (${pct}%, ${rem}k left)`);
             } else if (pct >= 75 && !warned75) {
               warned75 = true;
-              update(`Context at ${pct}%`);
+              update(null); // just trigger a refresh inject, no special message
             } else {
               refreshCache(); // Keep tokens current without triggering injection
             }
@@ -335,17 +347,17 @@ async function watch(transcriptPath, cacheFilePath, limitArg) {
         if (cmds.model && cmds.model !== lastModel) {
           lastModel = cmds.model;
           limit = contextLimit(cmds.model);
-          warned75 = false; warned90 = false;
+          warned75 = false; warned90 = false; warned95 = false;
           changed = true;
         }
         if (cmds.effort && cmds.effort !== lastEffort) {
           lastEffort = cmds.effort;
           changed = true;
         }
-        if (changed) update('Settings changed');
+        if (changed) update(null);
       } else if (obj.type === 'system' && obj.subtype === 'compact_boundary') {
-        warned75 = false; warned90 = false;
-        update('Context compacted');
+        warned75 = false; warned90 = false; warned95 = false;
+        update(null);
       }
     }
   }, 500);
