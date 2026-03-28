@@ -1,0 +1,10 @@
+{
+  "name": "claude-awareness",
+  "version": "0.1.0",
+  "description": "Context awareness plugin — tracks model, effort, token usage. Injects status into conversation when state changes.",
+  "author": {
+    "name": "Honeybee AI",
+    "email": "jocelyn@honeyb.dev"
+  },
+  "keywords": ["awareness", "context", "tokens", "model", "effort", "stigmergy"]
+}
