@@ -200,7 +200,7 @@ async function inject() {
   const used = Math.round(cache.tokens / 1000);
   const total = Math.round(cache.limit / 1000);
   const now = new Date();
-  const localTime = now.toLocaleString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true, timeZoneName: 'short' });
+  const localTime = now.toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', hour12: true, timeZoneName: 'short' });
   const msg = `[awareness] context: ${used}k/${total}k ${localTime}`;
 
   cache.processed = true;
