@@ -18,12 +18,28 @@ import { spawn } from 'node:child_process';
 import { homedir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { execSync } from 'node:child_process';
 
 const __filename = fileURLToPath(import.meta.url);
 const CACHE_DIR = join(homedir(), '.claude', 'awareness');
 const SETTINGS_PATH = join(homedir(), '.claude', 'settings.json');
 
 // --- Utilities ---
+
+function findClaudePid() {
+  // Walk up process tree from current process to find the claude/node parent
+  try {
+    let pid = process.ppid;
+    for (let i = 0; i < 10; i++) {
+      const info = execSync(`ps -o ppid=,comm= -p ${pid} 2>/dev/null`, { encoding: 'utf8' }).trim();
+      const [ppid, comm] = info.split(/\s+/, 2);
+      if (comm === 'claude' || (comm === 'node' && i > 0)) return pid;
+      pid = parseInt(ppid);
+      if (!pid || pid <= 1) break;
+    }
+  } catch {}
+  return null;
+}
 
 function formatDuration(ms) {
   const s = Math.floor(ms / 1000);
@@ -138,6 +154,24 @@ function coldScan(transcriptPath) {
 async function init() {
   mkdirSync(CACHE_DIR, { recursive: true });
 
+  // Clean up orphaned watchers from previous sessions
+  try {
+    const { readdirSync } = await import('node:fs');
+    for (const f of readdirSync(CACHE_DIR)) {
+      if (!f.endsWith('.pid')) continue;
+      const pFile = join(CACHE_DIR, f);
+      const pid = parseInt(readFileSync(pFile, 'utf8').trim());
+      try { process.kill(pid, 0); } // alive?
+      catch {
+        // Dead — clean up all files for this session
+        const sid = f.replace('.pid', '');
+        try { unlinkSync(pFile); } catch {}
+        try { unlinkSync(join(CACHE_DIR, `${sid}.json`)); } catch {}
+        try { unlinkSync(join(CACHE_DIR, `${sid}.watcher.log`)); } catch {}
+      }
+    }
+  } catch {}
+
   const input = parseHookInput(await readStdin());
   const { session_id, model, transcript_path } = input;
   if (!session_id || !transcript_path) process.exit(0);
@@ -154,6 +188,7 @@ async function init() {
   }
 
   const now = new Date().toISOString();
+  const claudePid = findClaudePid();
   writeCacheAtomic(cachePath(session_id), {
     processed: false,
     message: null,
@@ -162,6 +197,7 @@ async function init() {
     tokens,
     limit: contextLimit(currentModel),
     transcript: transcript_path,
+    claudePid,
     sessionStart: now,
     lastActivity: now,
     timestamp: now,
@@ -248,12 +284,20 @@ async function watch(transcriptPath, cacheFilePath, limitArg) {
   const cache = readCacheSafe(cacheFilePath);
   let lastInjectedAt = Date.now();
   const PERIODIC_MS = 2 * 60 * 1000; // 2 minutes
+  const claudePid = cache?.claudePid || null;
 
   if (cache) {
     lastTokens = cache.tokens || 0;
     lastModel = cache.model || '';
     lastEffort = cache.effort || '';
     if (cache.limit > 0) limit = cache.limit;
+  }
+
+  // Self-terminate if Claude process dies
+  function checkClaudeAlive() {
+    if (!claudePid) return true;
+    try { process.kill(claudePid, 0); return true; }
+    catch { return false; }
   }
 
   function update(message) {
@@ -301,6 +345,9 @@ async function watch(transcriptPath, cacheFilePath, limitArg) {
 
   // Poll for new content every 500ms
   setInterval(() => {
+    // Self-terminate if Claude is gone
+    if (!checkClaudeAlive()) process.exit(0);
+
     let currentSize;
     try { currentSize = statSync(transcriptPath).size; } catch { return; }
     if (currentSize <= bytesRead) return;
@@ -315,6 +362,9 @@ async function watch(transcriptPath, cacheFilePath, limitArg) {
     for (const line of buf.toString('utf8').split('\n').filter(Boolean)) {
       let obj;
       try { obj = JSON.parse(line); } catch { continue; }
+
+      // Session ended — self-terminate
+      if (obj.type === 'last-prompt') process.exit(0);
 
       if (obj.type === 'assistant') {
         const tokens = extractTokens(obj.message?.usage);
