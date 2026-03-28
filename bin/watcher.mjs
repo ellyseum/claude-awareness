@@ -123,11 +123,10 @@ function pidPath(key) {
 
 // --- Cold scan: read JSONL backwards for current state ---
 
-function coldScan(transcriptPath) {
-  let tokens = 0, model = '', effort = '';
+function coldScanTokens(transcriptPath) {
+  let tokens = 0;
   try {
     const lines = readFileSync(transcriptPath, 'utf8').split('\n').filter(Boolean);
-    let foundTokens = false, foundModel = false, foundEffort = false;
 
     for (let i = lines.length - 1; i >= 0; i--) {
       let obj;
@@ -135,22 +134,14 @@ function coldScan(transcriptPath) {
 
       if (obj.type === 'system' && obj.subtype === 'compact_boundary') break;
 
-      if (!foundTokens && obj.type === 'assistant') {
+      if (obj.type === 'assistant') {
         const t = extractTokens(obj.message?.usage);
-        if (t > 0) { tokens = t; foundTokens = true; }
+        if (t > 0) { tokens = t; break; }
       }
 
-      if ((!foundModel || !foundEffort) && obj.type === 'user') {
-        const content = extractContent(obj.message);
-        const cmds = parseSlashCommands(content);
-        if (!foundModel && cmds.model) { model = cmds.model; foundModel = true; }
-        if (!foundEffort && cmds.effort) { effort = cmds.effort; foundEffort = true; }
-      }
-
-      if (foundTokens && foundModel && foundEffort) break;
     }
   } catch { /* empty or unreadable */ }
-  return { tokens, model, effort };
+  return tokens;
 }
 
 // --- Commands ---
@@ -185,10 +176,8 @@ async function init() {
   let tokens = 0;
 
   if (existsSync(transcript_path)) {
-    const cold = coldScan(transcript_path);
-    if (cold.tokens > 0) tokens = cold.tokens;
-    if (cold.model) currentModel = cold.model;
-    if (cold.effort) currentEffort = cold.effort;
+    const coldTokens = coldScanTokens(transcript_path);
+    if (coldTokens > 0) tokens = coldTokens;
   }
 
   const now = new Date().toISOString();
