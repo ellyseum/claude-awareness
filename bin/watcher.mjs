@@ -23,6 +23,8 @@ import { execSync } from 'node:child_process';
 const __filename = fileURLToPath(import.meta.url);
 const CACHE_DIR = join(homedir(), '.claude', 'awareness');
 const SETTINGS_PATH = join(homedir(), '.claude', 'settings.json');
+const PERIODIC_MIN = 2;
+const PERIODIC_MS = PERIODIC_MIN * 60 * 1000;
 
 // --- Utilities ---
 
@@ -197,6 +199,14 @@ async function init() {
     lastActivity: now,
     timestamp: now,
   });
+
+  // SessionStart inject — one-time intro
+  process.stdout.write(JSON.stringify({
+    hookSpecificOutput: {
+      hookEventName: 'SessionStart',
+      additionalContext: `[awareness] plugin loaded. Context usage and current time will be auto-injected every ${PERIODIC_MIN} minutes.`,
+    },
+  }));
 }
 
 async function startWatcher() {
@@ -284,7 +294,6 @@ async function watch(transcriptPath, cacheFilePath, limitArg) {
   // Read initial state from cache (--init already computed the correct limit)
   const cache = readCacheSafe(cacheFilePath);
   let lastInjectedAt = Date.now();
-  const PERIODIC_MS = 2 * 60 * 1000; // 2 minutes
   const claudePid = cache?.claudePid || null;
 
   if (cache) {
