@@ -47,9 +47,9 @@ function getEffortFromSettings() {
 
 function extractTokens(usage) {
   if (!usage) return 0;
-  return (usage.cache_read_input_tokens || 0) +
-         (usage.cache_creation_input_tokens || 0) +
-         (usage.input_tokens || 0);
+  // cache_read is the actual context window usage.
+  // cache_create and input overlap — they become cache_read next turn.
+  return usage.cache_read_input_tokens || 0;
 }
 
 function extractContent(msg) {
@@ -221,12 +221,13 @@ async function watch(transcriptPath, cacheFilePath, limitArg) {
   let warned75 = false, warned90 = false;
   let lastTokens = 0, lastModel = '', lastEffort = '';
 
-  // Read initial state from cache
+  // Read initial state from cache (--init already computed the correct limit)
   const cache = readCacheSafe(cacheFilePath);
   if (cache) {
     lastTokens = cache.tokens || 0;
     lastModel = cache.model || '';
     lastEffort = cache.effort || '';
+    if (cache.limit > 0) limit = cache.limit;
   }
 
   function update(message) {
@@ -239,6 +240,17 @@ async function watch(transcriptPath, cacheFilePath, limitArg) {
       limit,
       timestamp: new Date().toISOString(),
     });
+  }
+
+  // Silent update: refresh tokens/state without triggering injection
+  function refreshCache() {
+    const current = readCacheSafe(cacheFilePath);
+    if (!current) return;
+    current.tokens = lastTokens;
+    current.model = lastModel;
+    current.effort = lastEffort;
+    current.limit = limit;
+    writeCacheAtomic(cacheFilePath, current);
   }
 
   // Wait for transcript to exist
@@ -280,7 +292,11 @@ async function watch(transcriptPath, cacheFilePath, limitArg) {
             } else if (pct >= 75 && !warned75) {
               warned75 = true;
               update(`Context at ${pct}%`);
+            } else {
+              refreshCache(); // Keep tokens current without triggering injection
             }
+          } else {
+            refreshCache();
           }
         }
       } else if (obj.type === 'user') {
