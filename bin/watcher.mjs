@@ -68,9 +68,15 @@ function readCacheSafe(path) {
 
 function extractTokens(usage) {
   if (!usage) return 0;
-  // cache_read is the actual context window usage.
-  // cache_create and input overlap — they become cache_read next turn.
-  return usage.cache_read_input_tokens || 0;
+  // All three fields are disjoint within a single turn:
+  //   cache_read  = tokens served from cache (hits)
+  //   cache_create = tokens written to cache this turn (misses)
+  //   input        = tokens neither cached nor being cached
+  // Sum = actual context window size. Using only cache_read underreports
+  // on resume/cold-start when the cache is partially evicted.
+  return (usage.cache_read_input_tokens || 0)
+       + (usage.cache_creation_input_tokens || 0)
+       + (usage.input_tokens || 0);
 }
 
 function extractContent(msg) {
