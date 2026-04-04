@@ -22,7 +22,6 @@ import { execSync } from 'node:child_process';
 
 const __filename = fileURLToPath(import.meta.url);
 const CACHE_DIR = join(homedir(), '.claude', 'awareness');
-const SETTINGS_PATH = join(homedir(), '.claude', 'settings.json');
 const PERIODIC_MIN = 2;
 const PERIODIC_MS = PERIODIC_MIN * 60 * 1000;
 
@@ -43,22 +42,16 @@ function findClaudePid() {
   return null;
 }
 
-function formatDuration(ms) {
-  const s = Math.floor(ms / 1000);
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m`;
-  const h = Math.floor(m / 60);
-  const rm = m % 60;
-  return rm > 0 ? `${h}h${rm}m` : `${h}h`;
+function isLargeModel(model) {
+  if (!model) return null;
+  return model.toLowerCase().includes('[1m]');
 }
 
 function contextLimit(model) {
-  // opus = 1M, everything else = 200k
-  if (!model) return 166000;
-  const m = model.toLowerCase();
-  if (m.includes('[1m]') || m.includes('opus')) return 966000;
-  return 166000;
+  const large = isLargeModel(model);
+  if (large === true) return 966000;
+  if (large === false) return 166000;
+  return 0; // unknown
 }
 
 function writeCacheAtomic(path, data) {
@@ -72,15 +65,6 @@ function readCacheSafe(path) {
   catch { return null; }
 }
 
-function getModelFromSettings() {
-  try { return JSON.parse(readFileSync(SETTINGS_PATH, 'utf8')).model || ''; }
-  catch { return ''; }
-}
-
-function getEffortFromSettings() {
-  try { return JSON.parse(readFileSync(SETTINGS_PATH, 'utf8')).effortLevel || 'high'; }
-  catch { return 'high'; }
-}
 
 function extractTokens(usage) {
   if (!usage) return 0;
@@ -104,8 +88,6 @@ function parseSlashCommands(text) {
   const changes = {};
   const modelMatch = text.match(/<command-name>\/model<\/command-name>[\s\S]*?<command-args>(.*?)<\/command-args>/);
   if (modelMatch?.[1]?.trim()) changes.model = modelMatch[1].trim();
-  const effortMatch = text.match(/<command-name>\/effort<\/command-name>[\s\S]*?<command-args>(.*?)<\/command-args>/);
-  if (effortMatch?.[1]?.trim()) changes.effort = effortMatch[1].trim();
   return changes;
 }
 
@@ -189,18 +171,24 @@ async function init() {
     if (coldTokens > 0) tokens = coldTokens;
   }
 
-  // Context limit: opus = 1M, everything else = 200k, tokens > 200k = definitely 1M
-  const limit = tokens > 166000 ? 966000 : contextLimit(model || getModelFromSettings());
-
   const now = new Date().toISOString();
   const claudePid = findClaudePid();
   const key = cacheKey(session_id, claudePid);
 
-  writeCacheAtomic(cachePath(key), {
+  // model field is populated on startup, empty on resume/clear/compact
+  const modelId = model || null;
+
+  // If tokens already exceed 200k, definitely 1M — override with synthetic model
+  let effectiveModel = modelId;
+  if (!effectiveModel && tokens > 166000) effectiveModel = 'unknown[1m]';
+
+  const limit = contextLimit(effectiveModel);
+  const cFile = cachePath(key);
+
+  writeCacheAtomic(cFile, {
     processed: false,
     message: null,
-    model: model || '',
-    effort: getEffortFromSettings(),
+    model: effectiveModel,
     tokens,
     limit,
     transcript: transcript_path,
@@ -210,24 +198,30 @@ async function init() {
     timestamp: now,
   });
 
-  // SessionStart inject — one-time intro
+  // SessionStart inject — include self-report instructions only when model is unknown
+  const baseMsg = `[awareness] plugin loaded. Context usage and current time will be auto-injected every ${PERIODIC_MIN} minutes.`;
+  const selfReportMsg = effectiveModel
+    ? ''
+    : ` IMPORTANT: The very first thing you must do before responding to the user is include the tag [model:YOUR_MODEL_ID] in your response, where YOUR_MODEL_ID is your exact model ID from "The exact model ID is" in your system prompt (e.g. [model:claude-opus-4-6[1m]] or [model:claude-sonnet-4-6]). This is required for context tracking on resume sessions.`;
+
   process.stdout.write(JSON.stringify({
     hookSpecificOutput: {
       hookEventName: 'SessionStart',
-      additionalContext: `[awareness] plugin loaded. Context usage and current time will be auto-injected every ${PERIODIC_MIN} minutes.`,
+      additionalContext: baseMsg + selfReportMsg,
     },
   }));
 }
 
 async function startWatcher() {
   const input = parseHookInput(await readStdin());
-  const { session_id, transcript_path, model } = input;
+  const { session_id, transcript_path } = input;
   if (!session_id || !transcript_path) process.exit(0);
 
   const claudePid = findClaudePid();
   const key = cacheKey(session_id, claudePid);
   const cFile = cachePath(key);
-  const limit = contextLimit(model);
+  const cache = readCacheSafe(cFile);
+  const limit = cache?.limit || 0;
 
   const child = spawn('node', [
     __filename, '--watch', transcript_path, cFile, String(limit),
@@ -252,18 +246,26 @@ async function inject() {
   if (!cache || cache.processed) process.exit(0);
 
   const used = Math.round(cache.tokens / 1000);
-  const total = Math.round(cache.limit / 1000);
   const now = new Date();
   const localTime = now.toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', hour12: true, timeZoneName: 'short' });
-  const pct = total > 0 ? Math.floor(used * 100 / total) : 0;
-  const rem = total - used;
-  let warning = '';
-  if (pct >= 95) {
-    warning = ` | AUTOCOMPACT IMMINENT (${pct}%, ${rem}k left) — compact or wrap up`;
-  } else if (pct >= 90) {
-    warning = ` | autocompact approaching (${pct}%, ${rem}k left)`;
+
+  let limitStr, warning = '';
+  if (!cache.model) {
+    // Unknown model — ask model to self-report
+    limitStr = '???';
+    warning = ` — model unknown. Include [model:YOUR_MODEL_ID] in your response (from "The exact model ID is" in your system prompt).`;
+  } else {
+    const total = Math.round(cache.limit / 1000);
+    limitStr = `${total}k`;
+    const pct = total > 0 ? Math.floor(used * 100 / total) : 0;
+    const rem = total - used;
+    if (pct >= 95) {
+      warning = ` | AUTOCOMPACT IMMINENT (${pct}%, ${rem}k left) — compact or wrap up`;
+    } else if (pct >= 90) {
+      warning = ` | autocompact approaching (${pct}%, ${rem}k left)`;
+    }
   }
-  const msg = `[awareness] context: ${used}k/${total}k ${localTime}${warning}`;
+  const msg = `[awareness] context: ${used}k/${limitStr} ${localTime}${warning}`;
 
   cache.processed = true;
   writeCacheAtomic(cFile, cache);
@@ -299,18 +301,28 @@ async function cleanup() {
 async function watch(transcriptPath, cacheFilePath, limitArg) {
   let limit = parseInt(limitArg);
   let warned75 = false, warned90 = false, warned95 = false;
-  let lastTokens = 0, lastModel = '', lastEffort = '';
+  let lastTokens = 0;
+  let model = null;
 
   // Read initial state from cache (--init already computed the correct limit)
   const cache = readCacheSafe(cacheFilePath);
   let lastInjectedAt = Date.now();
   const claudePid = cache?.claudePid || null;
-
   if (cache) {
     lastTokens = cache.tokens || 0;
-    lastModel = cache.model || '';
-    lastEffort = cache.effort || '';
+    model = cache.model || null;
     if (cache.limit > 0) limit = cache.limit;
+  }
+
+  function checkAssistantTextForModel(msg) {
+    // On resume, model includes [model:xxx] tag in first response — parse it
+    if (model) return;
+    const text = extractContent(msg);
+    const match = text.match(/\[model:([\w\-\[\]]+)\]/);
+    if (!match) return;
+    model = match[1];
+    limit = contextLimit(model);
+    update(null);
   }
 
   // Self-terminate if Claude process dies
@@ -337,8 +349,7 @@ async function watch(transcriptPath, cacheFilePath, limitArg) {
     writeCacheAtomic(cacheFilePath, {
       processed: false,
       message,
-      model: lastModel,
-      effort: lastEffort,
+      model,
       tokens: lastTokens,
       limit,
       sessionStart: current?.sessionStart || new Date().toISOString(),
@@ -357,8 +368,7 @@ async function watch(transcriptPath, cacheFilePath, limitArg) {
     const current = readCacheSafe(cacheFilePath);
     if (!current) return;
     current.tokens = lastTokens;
-    current.model = lastModel;
-    current.effort = lastEffort;
+    current.model = model;
     current.limit = limit;
     current.lastActivity = new Date().toISOString();
     writeCacheAtomic(cacheFilePath, current);
@@ -401,6 +411,13 @@ async function watch(transcriptPath, cacheFilePath, limitArg) {
         const tokens = extractTokens(obj.message?.usage);
         if (tokens > 0) {
           lastTokens = tokens;
+          // Auto-upgrade: if tokens exceed 200k, definitely 1M
+          if (lastTokens > 166000 && !isLargeModel(model)) {
+            model = model ? model + '[1m]' : 'unknown[1m]';
+            limit = 966000;
+            warned75 = false; warned90 = false; warned95 = false;
+          }
+          checkAssistantTextForModel(obj.message);
           if (limit > 0) {
             const pct = Math.floor(lastTokens * 100 / limit);
             const rem = Math.round((limit - lastTokens) / 1000);
@@ -412,30 +429,24 @@ async function watch(transcriptPath, cacheFilePath, limitArg) {
               update(`autocompact approaching (${pct}%, ${rem}k left)`);
             } else if (pct >= 75 && !warned75) {
               warned75 = true;
-              update(null); // just trigger a refresh inject, no special message
+              update(null);
             } else {
-              refreshCache(); // Keep tokens current without triggering injection
+              refreshCache();
             }
           } else {
             refreshCache();
           }
         }
       } else if (obj.type === 'user') {
+        // Model switch — detect from /model command-args in JSONL
         const content = extractContent(obj.message);
         const cmds = parseSlashCommands(content);
-        let changed = false;
-
-        if (cmds.model && cmds.model !== lastModel) {
-          lastModel = cmds.model;
-          limit = contextLimit(cmds.model);
+        if (cmds.model) {
+          model = cmds.model;
+          limit = contextLimit(model);
           warned75 = false; warned90 = false; warned95 = false;
-          changed = true;
+          update(null);
         }
-        if (cmds.effort && cmds.effort !== lastEffort) {
-          lastEffort = cmds.effort;
-          changed = true;
-        }
-        if (changed) update(null);
       } else if (obj.type === 'system' && obj.subtype === 'compact_boundary') {
         warned75 = false; warned90 = false; warned95 = false;
         update(null);
