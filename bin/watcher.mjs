@@ -253,7 +253,7 @@ async function inject() {
 
   const used = Math.round(cache.tokens / 1000);
   const now = new Date();
-  const localTime = now.toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', hour12: true, timeZoneName: 'short' });
+  const localTime = now.toLocaleString('en-US', { month: '2-digit', day: '2-digit', year: '2-digit', hour: 'numeric', minute: '2-digit', hour12: true, timeZoneName: 'short' });
 
   let limitStr, warning = '';
   if (!cache.model) {
