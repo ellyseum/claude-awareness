@@ -1,10 +1,20 @@
 {
   "name": "claude-awareness",
   "version": "0.1.0",
-  "description": "Context awareness plugin — tracks model, effort, token usage. Injects status into conversation when state changes.",
+  "description": "Context awareness plugin \u00e2\u20ac\u201d tracks model, effort, token usage. Injects status into conversation when state changes.",
   "author": {
-    "name": "Honeybee AI",
-    "email": "jocelyn@honeyb.dev"
+    "name": "Ellyseum",
+    "email": "jocelyn@ellyseum.dev"
   },
-  "keywords": ["awareness", "context", "tokens", "model", "effort", "stigmergy"]
+  "keywords": [
+    "awareness",
+    "context",
+    "tokens",
+    "model",
+    "effort",
+    "stigmergy"
+  ],
+  "repository": "https://github.com/ellyseum/claude-awareness",
+  "homepage": "https://github.com/ellyseum/claude-awareness#readme",
+  "license": "MIT"
 }
