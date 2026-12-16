@@ -1,0 +1,16 @@
+.DS_Store
+node_modules/
+*.log
+
+# Agent tooling
+.claude/
+CLAUDE.md
+AGENTS.md
+GEMINI.md
+.cursor/
+.cursorrules
+.omega/
+.context/
+plans/
+docs/superpowers/
+.github/copilot-instructions.md
